@@ -402,10 +402,12 @@ function renderAuth(){
     </div>
     <button class="btn primary" style="width:100%;margin-top:6px" id="f-go">${signup?'Create account & continue':'Sign in'}</button>
     ${!signup?`<div class="toggle"><button id="f-forgot">Forgot password?</button></div>`:''}
+    ${!signup?`<div class="toggle">Have a code from your parent? <button id="f-kid">Enter it here</button></div>`:''}
     <div class="toggle">${signup?'Already set up?':'Need an account?'} <button id="f-toggle">${signup?'Sign in':'Create one'}</button></div>
   </div></div>`;
   $("#f-toggle").onclick=()=>{ state.authMode = signup?"login":"signup"; renderAuth(); };
   $("#f-go").onclick = signup?doSignup:doLogin;
+  { const fk=$("#f-kid"); if(fk) fk.onclick=()=>renderKidCode(''); }
   if(signup){ const ind=$("#f-industry"), box=$("#f-jr-safe"); if(ind&&box){ const sync=()=>{ box.style.display=ind.value==='junior'?'block':'none'; }; ind.onchange=sync; sync(); } }
   if(!signup){ const fp=$("#f-forgot"); if(fp) fp.onclick=()=>{ state.authMode="forgot"; renderAuth(); }; }
   if(!signup){ const em=$("#f-email"), pw=$("#f-pass"); if(em&&em.value&&pw) pw.focus(); else if(em) em.focus(); }
@@ -5247,14 +5249,55 @@ function jrSafetyHtml(kidName){ const k=kidName?esc(kidName):'your child'; const
     <b>In the app</b>${ul([
       `You are the account owner. You see everything: customers, jobs, money, posts, calls and messages.`,
       `Through age 13, every new customer, every customer address change and every social media post waits for your OK. A job cannot be booked for a customer you have not approved. From age 14 you can keep these approvals on.`,
-      `Donna asks only for a first name, a birth month and year, and a sign-in email you choose. She never asks for a last name, a school or your home address.`,
-      `${K}'s sign-in cannot change billing, the phone number or the parent controls.`,
+      `Donna asks only for a first name and a birth month and year. She never asks for a last name, a school or your home address.`,
+      `${K} cannot sign up alone and has no password. You approve each phone or tablet ${k} uses, and you can remove one at any time. ${K} cannot change billing, the phone number or the parent controls.`,
       `Donna never posts to social media. She helps write the post and reminds ${k} when it is time to post it.`,
       `Flyers show a first name and the business name only.`,
       `Online payments go to a Stripe account in your name. Donna never holds the money.`,
       `To delete everything, email accounts@sidekicklogistics.com from your sign-in email.`])}
     <div style="color:var(--muted)"><b style="color:var(--ink)">What Donna cannot do.</b> Donna is software. She can make mistakes, and she cannot watch ${k} in person. Please read the safety rules in the business plan together, and look at the calls and messages often.</div></div>`; }
 function jrSafetyOpen(kidName){ const o=ctOverlay(jrSafetyHtml(kidName)+`<div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn sm primary" id="jr-safe-x">Close</button></div>`); o.querySelector('#jr-safe-x').onclick=()=>o.remove(); return false; }
+// ---- Junior: how the kid gets in. No password and no sign-up for the kid: a parent approves every device.
+// Two ways: a code from the Parent corner for the kid's own phone or tablet, or kid mode on the parent's phone (parent PIN to get back).
+async function jaApi(body){ const { data, error }=await db.functions.invoke('junior-access',{ body }); if(error){ try{ return await error.context.json(); }catch(_e){ return { ok:false, message:'Could not reach Donna. Try again in a minute.' }; } } return data||{ ok:false, message:'Could not reach Donna. Try again in a minute.' }; }
+const jaGet=k=>{ try{ return localStorage.getItem(k)||''; }catch(_e){ return ''; } };
+const jaSet=(k,v)=>{ try{ if(v) localStorage.setItem(k,v); else localStorage.removeItem(k); }catch(_e){} };
+async function jaSwitch(tokenHash){ try{ await db.auth.signOut({ scope:'local' }); }catch(_e){} const { error }=await db.auth.verifyOtp({ token_hash:tokenHash, type:'magiclink' }); return !error; }
+function renderKidCode(pre){
+  document.getElementById("root").innerHTML=`<div class="gate"><div class="gate-card">
+    <div class="brand"><span class="mark">${I.bot}</span><div><b>${esc(DEFAULT_NAME)}</b><small>Junior Entrepreneurs</small></div></div>
+    <h1>Enter your parent's code</h1>
+    <p class="lede">Ask your parent to open Donna, go to Parent corner, and tap "Add a phone or tablet". They will get a code with 6 letters and numbers for you.</p>
+    <div class="msg" id="auth-msg"></div>
+    <div class="field"><label class="lab">Code from your parent</label><input class="inp" id="kc-code" maxlength="7" autocapitalize="characters" autocomplete="off" spellcheck="false" style="font-size:22px;letter-spacing:4px;text-align:center;text-transform:uppercase" value="${esc(pre||'')}"></div>
+    <button class="btn primary" style="width:100%;margin-top:6px" id="kc-go">Start</button>
+    <div class="toggle">Are you the parent? <button id="kc-back">Sign in</button></div>
+  </div></div>`;
+  $("#kc-back").onclick=()=>{ state.authMode='login'; renderAuth(); };
+  const go=async()=>{ const code=$("#kc-code").value.toUpperCase().replace(/[^A-Z0-9]/g,''); if(code.length!==6){ authErr('The code has 6 letters and numbers.'); return; }
+    const b=$("#kc-go"); b.disabled=true; b.textContent='One moment…'; const x=await jaApi({ action:'device_link', code });
+    if(!x.ok||!x.token_hash){ b.disabled=false; b.textContent='Start'; authErr(x.message||'That code did not work. Ask your parent for a new one.'); return; }
+    if(!(await jaSwitch(x.token_hash))){ b.disabled=false; b.textContent='Start'; authErr('Could not finish. Ask your parent for a new code.'); return; }
+    jaSet('jr-device',x.device_id); jaSet('jr-kidmode',''); await jaApi({ action:'device_seen', device_id:x.device_id }); location.replace(location.pathname); };
+  $("#kc-go").onclick=go; $("#kc-code").onkeydown=e=>{ if(e.key==='Enter') go(); }; $("#kc-code").focus();
+}
+// Runs once the dashboard is up. Kid: check the parent has not removed this device; in kid mode show the way back for the parent.
+function jaAfterBoot(){
+  const old=document.getElementById('ja-parent-btn'); if(old) old.remove();
+  if(!juniorOn()) return;
+  if(isManager()){ jaSet('jr-device',''); jaSet('jr-kidmode',''); return; }
+  const dev=jaGet('jr-device'); if(!dev) return;
+  jaApi({ action:'status', device_id:dev }).then(x=>{ if(x&&x.ok&&x.device_ok===false){ jaSet('jr-device',''); jaSet('jr-kidmode',''); signOut(); } });
+  if(!jaGet('jr-kidmode')) return;
+  const b=document.createElement('button'); b.id='ja-parent-btn'; b.className='btn sm'; b.textContent='Parent'; b.title='Back to the Parent corner (needs the parent PIN)';
+  b.style.cssText='position:fixed;right:12px;bottom:12px;z-index:900;box-shadow:0 2px 10px rgba(0,0,0,.18)'; document.body.appendChild(b);
+  b.onclick=()=>{ const o=ctOverlay(`<div style="font-weight:700;font-size:16px;margin-bottom:6px">Parent PIN</div><div style="font-size:13.5px;color:var(--muted);margin-bottom:10px">Enter the parent PIN to go back to the Parent corner.</div><input class="inp" id="ja-pin-in" type="password" inputmode="numeric" maxlength="6" autocomplete="off" style="font-size:20px;letter-spacing:6px;text-align:center"><div id="ja-pin-err" style="color:var(--bad,#b42318);font-size:13px;min-height:18px;margin-top:6px"></div><div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px"><button class="btn sm" id="ja-pin-c">Cancel</button><button class="btn sm primary" id="ja-pin-ok">Unlock</button></div>`);
+    const inp=o.querySelector('#ja-pin-in'); inp.focus(); o.querySelector('#ja-pin-c').onclick=()=>o.remove();
+    const ok=async()=>{ const btn=o.querySelector('#ja-pin-ok'); btn.disabled=true; const x=await jaApi({ action:'kid_mode_exit', device_id:dev, pin:inp.value });
+      if(!x.ok||!x.token_hash){ btn.disabled=false; inp.value=''; o.querySelector('#ja-pin-err').textContent=x.message||'That PIN is not right.'; return; }
+      jaSet('jr-device',''); jaSet('jr-kidmode',''); if(!(await jaSwitch(x.token_hash))){ location.replace(location.pathname); return; } location.replace(location.pathname); };
+    o.querySelector('#ja-pin-ok').onclick=ok; inp.onkeydown=e=>{ if(e.key==='Enter') ok(); }; };
+}
 async function jrApi(body){ const { data, error }=await db.functions.invoke('junior',{ body }); if(error){ try{ return await error.context.json(); }catch(_e){ return { ok:false, error:error.message||'error' }; } } return data||{ ok:false, error:'empty' }; }
 const jrDay=d=>{ if(!d) return ''; const x=new Date(String(d).slice(0,10)+'T12:00:00'); return x.toLocaleDateString('en-US',{ weekday:'short', month:'short', day:'numeric' }); };
 const jrTime=t=>{ if(!t) return ''; const [h,m]=String(t).split(':').map(Number); return `${((h+11)%12)+1}:${String(m).padStart(2,'0')} ${h<12?'am':'pm'}`; };
@@ -5470,7 +5513,7 @@ async function pageJunior(){
   // ---------------------------------------------------------------- parent corner
   async function parentPage(){
     if(!parent){ root.innerHTML=`<div class="jr-hero"><h1>Parent corner</h1><p>This part is for your parent. They sign in with their own email.</p></div>`; return; }
-    const a=await jrApi({ action:'approvals' }); const pc=(a&&a.customers)||[], pp=(a&&a.posts)||[];
+    const [a, acc0]=await Promise.all([jrApi({ action:'approvals' }), jaApi({ action:'status' })]); const acc=(acc0&&acc0.ok)?acc0:{ pin_set:false, devices:[] }; const pc=(a&&a.customers)||[], pp=(a&&a.posts)||[];
     root.innerHTML=head('Parent corner',`You see everything ${esc(kid)} does in Donna: customers, jobs, money, posts, calls and messages. ${o.approvals_locked?`Because ${esc(kid)} is 13 or younger, new customers and posts wait for your OK.`:`${esc(kid)} is 14 or older and can run things without your OK. You can keep approvals on.`}`)+`
       <div class="jr-card"><h2>Waiting for your OK (${pc.length+pp.length})</h2><span id="jr-a-msg" class="jr-ok"></span>
         ${pc.map(c=>`<div class="jr-row"><div class="g"><b>New customer: ${esc(c.name)}</b><div class="jr-sub">${esc([c.phone,c.street].filter(Boolean).join(' · ')||'No phone or street given')}</div></div><div class="jr-acts"><button class="btn sm primary" data-ok="customer:${c.id}">Approve</button><button class="btn sm" data-no="customer:${c.id}">Decline</button></div></div>`).join('')}
@@ -5482,9 +5525,18 @@ async function pageJunior(){
           <div class="field"><label class="lab">Tell me about approvals by</label><select class="inp" id="jr-k-notify">${[['both','Text and email'],['text','Text only'],['email','Email only']].map(x=>`<option value="${x[0]}" ${o.controls.notify===x[0]?'selected':''}>${x[1]}</option>`).join('')}</select></div>
           <div class="jr-acts"><button class="btn primary" id="jr-k-save">Save controls</button><span id="jr-k-msg" class="jr-ok"></span></div>
           <div class="jr-sub" style="margin-top:10px">Work hours: set the days and times Donna may book jobs on the <a href="#" data-go="schedule">Schedule</a> page. Donna never tells a caller ${esc(kid)}'s age, last name or home address.</div></div>
-        <div class="jr-card"><h2>${esc(kid)}'s sign-in</h2>
-          <div class="jr-sub">${o.profile.kid_login?`${esc(kid)} signs in with <b>${esc(o.profile.kid_email||'their own email')}</b>. They see a simpler menu and cannot change billing, the phone number or these controls.`:`${esc(kid)} does not have a sign-in yet. Make one here. They get the kid menu and cannot change billing, the phone number or these controls.`}</div>
-          ${o.profile.kid_login?`<div class="jr-acts" style="margin-top:10px"><button class="btn sm" data-go="staff">Manage sign-in</button></div>`:`<div class="field" style="margin-top:10px"><label class="lab">Email ${esc(kid)} will sign in with</label><input class="inp" id="jr-u-email" inputmode="email" placeholder="An email you can check"></div><div class="field"><label class="lab">Starting password (8 or more characters)</label><input class="inp" id="jr-u-pass" type="password" autocomplete="new-password"></div><div class="jr-acts"><button class="btn sm primary" id="jr-u-make">Make the sign-in</button></div><div class="jr-err" id="jr-u-err"></div>`}
+        <div class="jr-card"><h2>How ${esc(kid)} gets in</h2>
+          <div class="jr-sub">${esc(kid)} cannot sign up alone and has no password. You approve every phone or tablet here, and you can remove one at any time. ${esc(kid)} sees a simpler menu and cannot change billing, the phone number or these controls.</div>
+          <div style="font-weight:700;font-size:13.5px;margin-top:14px">On this phone</div>
+          <div class="jr-sub">Hand this phone to ${esc(kid)}. Donna switches to the kid menu. Your parent PIN is needed to come back here.</div>
+          <div class="jr-acts" style="margin-top:8px"><button class="btn sm primary" id="ja-hand" ${acc.pin_set?'':'disabled'}>Hand this phone to ${esc(kid)}</button><button class="btn sm" id="ja-pin">${acc.pin_set?'Change parent PIN':'Set a parent PIN first'}</button></div>
+          <div style="font-weight:700;font-size:13.5px;margin-top:14px">On ${esc(kid)}'s own phone or tablet</div>
+          <div class="jr-sub">Make a code here, then type it on ${esc(kid)}'s device. The code works once and lasts 15 minutes.</div>
+          <div class="jr-acts" style="margin-top:8px"><button class="btn sm primary" id="ja-code">Add a phone or tablet</button></div><div id="ja-codebox"></div>
+          <div style="font-weight:700;font-size:13.5px;margin-top:14px">Approved devices</div>
+          ${(acc.devices||[]).filter(d=>d.status==='active').map(d=>`<div class="jr-row"><div class="g"><b>${esc(d.label||'Device')}</b><div class="jr-sub">${d.kind==='kid_mode'?'Kid mode on a parent phone':'Added with a code'}${d.linked_at?' on '+esc(dDate(d.linked_at)):''}</div></div><div class="jr-acts"><button class="btn sm" data-ja-rm="${d.id}">Remove</button></div></div>`).join('')||`<div class="jr-sub">None yet.</div>`}
+          ${o.profile.kid_login&&o.profile.kid_email&&!/@kids\.sidekicklogistics\.com$/.test(o.profile.kid_email)?`<div class="jr-sub" style="margin-top:8px">${esc(kid)} also has an older email sign-in (${esc(o.profile.kid_email)}). <a href="#" data-go="staff">Manage it</a></div>`:''}
+          <div class="jr-err" id="ja-err"></div>
           <h2 style="margin-top:16px">Getting paid online</h2><div class="jr-sub">Cash works from day one. To take cards or Cash App, connect Stripe in your own name (you must be 18 or older). Money goes to your bank, and Donna never holds it.</div><div class="jr-acts" style="margin-top:10px"><button class="btn sm" data-go="settings">Open payment settings</button><button class="btn sm" data-go="billing">Plan and billing</button></div></div>
         <div class="jr-card"><h2>Your permission</h2><div class="jr-sub">You gave permission as ${esc(kid)}'s parent or guardian${o.profile.consent_at?' on '+esc(dDate(o.profile.consent_at)):''}. Donna keeps only what is needed to run the business: first name, birth month and year, and what ${esc(kid)} enters. To delete everything, email <b>accounts@sidekicklogistics.com</b> from your sign-in email and it is removed.</div><div class="jr-acts" style="margin-top:10px"><button class="btn sm" id="jr-k-edit">Change name or birth month</button></div></div>
       </div>
@@ -5494,6 +5546,15 @@ async function pageJunior(){
     root.querySelectorAll('[data-ok]').forEach(b=>b.onclick=()=>decide(b.dataset.ok,true));
     root.querySelectorAll('[data-no]').forEach(b=>b.onclick=()=>decide(b.dataset.no,false));
     $("#jr-k-save").onclick=async()=>{ const body={ action:'controls_save', notify:$("#jr-k-notify").value }; if(!o.approvals_locked) body.approvals=$("#jr-k-appr").checked?'on':'off'; const x=await jrApi(body); const m=$("#jr-k-msg"); m.textContent=x.ok?'Saved.':(x.message||'Could not save.'); m.className=x.ok?'jr-ok':'jr-err'; };
+    { const jerr=m=>{ const e=$("#ja-err"); if(e) e.textContent=m||''; };
+      $("#ja-pin").onclick=async()=>{ const v=await uiPrompt('Choose a parent PIN with 4 to 6 numbers. You will need it to get back to the Parent corner after you hand the phone over. Do not share it with '+kid+'.',''); if(!v) return; const x=await jaApi({ action:'pin_set', pin:String(v).trim() }); if(!x.ok){ jerr(x.message||'Could not save the PIN.'); return; } pageJunior(); };
+      $("#ja-hand").onclick=async()=>{ if(!(await uiConfirm(`Hand this phone to ${kid}? Donna will switch to the kid menu. You will need your parent PIN to come back.`))) return; const b=$("#ja-hand"); b.disabled=true; const x=await jaApi({ action:'kid_mode_start' });
+        if(!x.ok||!x.token_hash){ b.disabled=false; jerr(x.message||'Could not start kid mode.'); return; }
+        if(!(await jaSwitch(x.token_hash))){ location.replace(location.pathname); return; } jaSet('jr-device',x.device_id); jaSet('jr-kidmode','1'); await jaApi({ action:'device_seen', device_id:x.device_id }); location.replace(location.pathname); };
+      $("#ja-code").onclick=async()=>{ const b=$("#ja-code"); b.disabled=true; const x=await jaApi({ action:'device_code' }); b.disabled=false; if(!x.ok){ jerr(x.message||'Could not make a code.'); return; } jerr('');
+        const url=location.origin+location.pathname+'?kid='+x.code; let qr=''; try{ if(!window.qrcode) await new Promise((res,rej)=>{ const sc=document.createElement('script'); sc.src='https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js'; sc.onload=res; sc.onerror=rej; document.head.appendChild(sc); }); const q=window.qrcode(0,'M'); q.addData(url); q.make(); qr=q.createSvgTag({ cellSize:4, margin:2 }); }catch(_e){ qr=''; }
+        $("#ja-codebox").innerHTML=`<div style="border:1px dashed var(--line);border-radius:12px;padding:14px;margin-top:10px;text-align:center"><div class="jr-sub">Code for ${esc(kid)}'s device</div><div style="font-size:30px;font-weight:800;letter-spacing:6px;margin:6px 0">${esc(x.code)}</div>${qr?`<div style="margin:6px 0">${qr}</div>`:''}<div class="jr-sub">On ${esc(kid)}'s device, open <b>${esc(location.host)}</b>, tap "Have a code from your parent?" and type this code. Or point the camera at the square. Good for ${x.minutes||15} minutes, one time.</div></div>`; };
+      root.querySelectorAll('[data-ja-rm]').forEach(b=>b.onclick=async()=>{ if(!(await uiConfirm(`Remove this device? ${kid} will be signed out of it and will need a new code from you.`))) return; const x=await jaApi({ action:'device_revoke', id:b.dataset.jaRm }); if(!x.ok){ jerr(x.message||'Could not remove it.'); return; } pageJunior(); }); }
     $("#jr-k-edit").onclick=()=>jrSetup(root,o);
     const mk=$("#jr-u-make"); if(mk) mk.onclick=async()=>{ const email=$("#jr-u-email").value.trim(), pass=$("#jr-u-pass").value; const err=m=>{ $("#jr-u-err").textContent=m; };
       if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return err('Enter an email address.'); if(pass.length<8) return err('Use a password with 8 or more characters.');
@@ -7240,11 +7301,11 @@ async function boot(){
   if(pendingRecovery){ state.authMode="reset"; renderAuth(); return; }
   document.getElementById("root").innerHTML=`<div class="booting">Loading…</div>`;
   const { data:{ session } } = await db.auth.getSession();
-  if(!session){ renderAuth(); return; }
+  if(!session){ const kc=new URLSearchParams(location.search).get('kid'); if(kc){ renderKidCode(String(kc).toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,6)); return; } renderAuth(); return; }
   let ok = await loadData();
   if(!ok){ await new Promise(r=>setTimeout(r,1200)); ok = await loadData(); } // give the signup trigger a moment
   if(ok){ if(new URLSearchParams(location.search).get('billing')){ await billingReturn(); if(!needsOnboarding()&&isManager()) state.view='billing'; }
-    const forceSetup=new URLSearchParams(location.search).has('setup')&&isManager(); if(forceSetup){ state.wizStep=0; state.wz=null; } if(needsOnboarding()||forceSetup){ renderWizard(); } else { renderApp(); } } else { renderAuth(); }
+    const forceSetup=new URLSearchParams(location.search).has('setup')&&isManager(); if(forceSetup){ state.wizStep=0; state.wz=null; } if(needsOnboarding()||forceSetup){ renderWizard(); } else { renderApp(); try{ jaAfterBoot(); }catch(_e){} } } else { renderAuth(); }
 }
 db.auth.onAuthStateChange((event)=>{ if(event==='PASSWORD_RECOVERY'){ pendingRecovery=true; state.authMode='reset'; renderAuth(); } });
 if('speechSynthesis' in window){ window.speechSynthesis.getVoices(); window.speechSynthesis.onvoiceschanged=()=>{}; }
