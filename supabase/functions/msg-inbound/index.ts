@@ -1,4 +1,4 @@
-// msg-inbound (v12)
+// msg-inbound (v18)
 // Twilio SMS intake. Two paths:
 //  1) SHARED toll-free number (reminders/confirmations): match the sender to a
 //     recent appointment, handle STOP, then let msg-quick handle confirm / reschedule /
@@ -113,7 +113,13 @@ async function handleShared(sb: any, from: string, bodyText: string, upper: stri
     .select("id, account_id, starts_at, confirmed_at, contact_id, contacts(phone, name)")
     .in("status", ["scheduled", "confirmed"]).gt("starts_at", sinceIso).order("starts_at", { ascending: true }).limit(500);
   const match = (appts || []).find((a: any) => last10(a?.contacts?.phone || "") === fromL10);
-  if (!match) { if (crew) return xml(`Didn't catch that. Text HELP for what I can do.`); return xml(); }
+  if (!match) {
+    if (crew) return xml(`Didn't catch that. Text HELP for what I can do.`);
+    // v18: nobody to route this to (no recent or upcoming appointment for this phone). Say so instead of staying silent.
+    console.warn("msg-inbound: unmatched reply on the shared number from", fromL10.slice(-4));
+    if (!bodyText || OPT_OUT.has(upper) || OPT_IN.has(upper) || upper === "HELP") return xml();
+    return xml("Thanks for your message. This number sends automated notifications and is not monitored. Please call the business directly. Reply STOP to opt out.");
+  }
 
   const accountId = match.account_id as string;
   const { data: acct } = await sb.from("accounts").select("name, settings").eq("id", accountId).maybeSingle();
@@ -145,7 +151,11 @@ Deno.serve(async (req: Request) => {
 
   if (!TWILIO_AUTH_TOKEN) { console.error("msg-inbound: TWILIO_AUTH_TOKEN not set"); return new Response("transport not configured", { status: 503 }); }
   const signature = req.headers.get("X-Twilio-Signature") ?? "";
-  const verified = await verifyTwilio(req.url, params, signature);
+  // v18: Twilio signs the PUBLIC webhook URL. Inside the edge runtime req.url is "http://<ref>.supabase.co/msg-inbound"
+  // (no https, no /functions/v1), so checking against it rejected every real text. Check the public form first.
+  const u = new URL(req.url);
+  const publicUrl = `https://${u.host}/functions/v1/msg-inbound${u.search}`;
+  const verified = (await verifyTwilio(publicUrl, params, signature)) || (await verifyTwilio(req.url, params, signature));
   if (!verified) { console.warn("msg-inbound: signature verification failed", req.url); return new Response("forbidden", { status: 403 }); }
 
   const from = (params["From"] ?? "").trim();
