@@ -1,4 +1,4 @@
-// msg-inbound (v18)
+// msg-inbound (v19)
 // Twilio SMS intake. Two paths:
 //  1) SHARED toll-free number (reminders/confirmations): match the sender to a
 //     recent appointment, handle STOP, then let msg-quick handle confirm / reschedule /
@@ -11,6 +11,8 @@
 // v12: tenant-number path converses (msg-brain) ONLY when settings.sms.two_way && two_way_verified; otherwise it
 //     acknowledges inline and forwards to the owner. Notifications always leave via the toll-free (see msg-send).
 // v17: an owner/admin replying to a setup question Donna texted (settings.onboarding.pending_question) is filed via setup/answer.
+// v19: a reply on the shared number goes to the business that texted that person MOST RECENTLY (sms_outbound_log, 30 days),
+//     even with no appointment on file; the reply names that business and its phone number.
 // verify_jwt = false because Twilio authenticates by signature.
 
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
@@ -112,7 +114,31 @@ async function handleShared(sb: any, from: string, bodyText: string, upper: stri
   const { data: appts } = await sb.from("appointments")
     .select("id, account_id, starts_at, confirmed_at, contact_id, contacts(phone, name)")
     .in("status", ["scheduled", "confirmed"]).gt("starts_at", sinceIso).order("starts_at", { ascending: true }).limit(500);
-  const match = (appts || []).find((a: any) => last10(a?.contacts?.phone || "") === fromL10);
+  const mine = (appts || []).filter((a: any) => last10(a?.contacts?.phone || "") === fromL10);
+  // v19: several businesses may have texted this person. The one that texted them most recently owns the reply.
+  let lastAccount: string | null = null;
+  try {
+    const { data: lastOut } = await sb.from("sms_outbound_log").select("account_id").eq("to_l10", fromL10).not("account_id", "is", null)
+      .gt("created_at", new Date(Date.now() - 30 * 86400000).toISOString()).order("created_at", { ascending: false }).limit(1).maybeSingle();
+    lastAccount = (lastOut as any)?.account_id || null;
+  } catch (e) { console.error("msg-inbound: outbound log lookup", String(e)); }
+  const match = lastAccount ? (mine.find((a: any) => a.account_id === lastAccount) || null) : (mine[0] || null);
+  if (!match && lastAccount && !crew) {
+    // We know which business texted them, but there is no appointment to act on: tell the business, and name it in the reply.
+    const [{ data: la }, { data: asst }] = await Promise.all([
+      sb.from("accounts").select("name, settings").eq("id", lastAccount).maybeSingle(),
+      sb.from("assistants").select("twilio_number").eq("account_id", lastAccount).not("twilio_number", "is", null).order("created_at").limit(1).maybeSingle(),
+    ]);
+    const ls: any = (la as any)?.settings || {}; const biz = String((la as any)?.name || "the business");
+    if (OPT_OUT.has(upper)) { await sb.from("suppressions").upsert({ account_id: lastAccount, customer_identifier: from, reason: "opt_out" }, { onConflict: "account_id,customer_identifier" }); return xml(); }
+    if (OPT_IN.has(upper)) { await sb.from("suppressions").delete().eq("account_id", lastAccount).eq("customer_identifier", from); return xml(); }
+    if (!bodyText || upper === "HELP") return xml();
+    const box = String(ls.alert_email || ls.escalation_email || "").trim();
+    const fromA = String(ls.email_reply_from || `${biz} <no-reply@client.sidekicklogistics.com>`).trim();
+    if (box) await sendEmail(fromA, box, `Text reply from ${from}`, `${from} replied to a text from ${biz}:\n\n"${bodyText}"\n\nDonna told them you will follow up. Reach them at ${from}.`);
+    const d = last10(String((asst as any)?.twilio_number || "")); const phone = d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : "";
+    return xml(`Thanks for your message. ${biz} will follow up if needed.${phone ? ` For anything urgent, call ${biz} at ${phone}.` : ""} Reply STOP to opt out.`);
+  }
   if (!match) {
     if (crew) return xml(`Didn't catch that. Text HELP for what I can do.`);
     // v18: nobody to route this to (no recent or upcoming appointment for this phone). Say so instead of staying silent.

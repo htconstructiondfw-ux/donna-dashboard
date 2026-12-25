@@ -1,7 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-// Donna — msg-send (v5). The ONE place every text leaves Donna. Policy (Hubert, Nov 9):
+// Donna — msg-send (v6: every send is recorded in sms_outbound_log so replies can be routed to the right business). The ONE place every text leaves Donna. Policy (Hubert, Nov 9):
 //
 //   NOTIFICATIONS (default) — confirmations, reminders, pay/estimate/sign links, one-time codes, crew pages, owner alerts —
 //   ALWAYS go out from the shared toll-free number via its Messaging Service. Never from a tenant's number.
@@ -22,6 +22,10 @@ const json = (o: unknown, s = 200) => new Response(JSON.stringify(o), { status: 
 const twAuth = () => "Basic " + btoa(`${SID}:${TOK}`);
 const normPhone = (p: string) => String(p ?? "").replace(/[^\d+]/g, "");
 async function cfg(key: string): Promise<string> { const { data } = await supabase.from("app_config").select("value").eq("key", key).maybeSingle(); return String((data as any)?.value || "").trim(); }
+// Record who we texted and for which business (no message body). msg-inbound uses the most recent row to route a reply.
+async function logSend(accountId: string, to: string, via: string, sid: string | null) {
+  try { const l10 = to.replace(/\D/g, "").slice(-10); if (l10.length !== 10) return; await supabase.from("sms_outbound_log").insert({ account_id: accountId || null, to_l10: l10, via, sid }); } catch (e) { console.error("msg-send: log failed", String(e)); }
+}
 async function twilioSend(to: string, text: string, sender: { from?: string; msid?: string }) {
   const form = new URLSearchParams(); form.set("To", to); form.set("Body", text);
   if (sender.from) form.set("From", sender.from); else if (sender.msid) form.set("MessagingServiceSid", sender.msid);
@@ -61,6 +65,7 @@ Deno.serve(async (req: Request) => {
     if (explicitFrom && explicitFrom !== tenantNumber) return json({ ok: false, reason: "from_mismatch", expected: tenantNumber });
     const r = await twilioSend(to, text, { from: tenantNumber });
     if (!r.ok) return json({ ok: false, reason: "send_failed", via: "two_way", status: r.status, detail: r.j });
+    await logSend(accountId, to, "two_way", r.j.sid || null);
     return json({ ok: true, sid: r.j.sid, status: r.j.status, via: "two_way", from: tenantNumber });
   }
 
@@ -70,6 +75,7 @@ Deno.serve(async (req: Request) => {
   const tollfreeVerified = (await cfg("tollfree_verified")) === "true";
   const r = await twilioSend(to, text, { msid });
   if (!r.ok) return json({ ok: false, reason: "send_failed", via: "notifications", status: r.status, detail: r.j, tollfree_verified: tollfreeVerified });
+  await logSend(accountId, to, "notifications", r.j.sid || null);
   // Twilio queues even when the toll-free is unverified and then drops it; surface that so callers/logs can tell.
   return json({ ok: true, sid: r.j.sid, status: r.j.status, via: "notifications", tollfree_verified: tollfreeVerified, ...(tollfreeVerified ? {} : { warning: "tollfree_unverified: carriers will likely drop this message until verification completes" }) });
 });
