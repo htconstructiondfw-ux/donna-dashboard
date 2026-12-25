@@ -10,3 +10,13 @@ create table if not exists public.sms_outbound_log (
 );
 create index if not exists sms_outbound_log_to_idx on public.sms_outbound_log (to_l10, created_at desc);
 alter table public.sms_outbound_log enable row level security;
+
+-- Applied Dec 25, 2026 (migration sms_reply_pending).
+-- A reply on the shared number that could belong to more than one business. Donna asks which one and holds the message here.
+create table if not exists public.sms_reply_pending (
+  to_l10 text primary key,
+  options jsonb not null,
+  body text not null,
+  created_at timestamptz not null default now()
+);
+alter table public.sms_reply_pending enable row level security;

@@ -1,4 +1,4 @@
-// msg-inbound (v19)
+// msg-inbound (v20)
 // Twilio SMS intake. Two paths:
 //  1) SHARED toll-free number (reminders/confirmations): match the sender to a
 //     recent appointment, handle STOP, then let msg-quick handle confirm / reschedule /
@@ -13,6 +13,8 @@
 // v17: an owner/admin replying to a setup question Donna texted (settings.onboarding.pending_question) is filed via setup/answer.
 // v19: a reply on the shared number goes to the business that texted that person MOST RECENTLY (sms_outbound_log, 30 days),
 //     even with no appointment on file; the reply names that business and its phone number.
+// v20: when two or more businesses texted the person in the last 7 days and the reply does not make clear which one it is for,
+//     Donna asks "Which business is this for?" and holds the message (sms_reply_pending) until they answer.
 // verify_jwt = false because Twilio authenticates by signature.
 
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
@@ -115,56 +117,100 @@ async function handleShared(sb: any, from: string, bodyText: string, upper: stri
     .select("id, account_id, starts_at, confirmed_at, contact_id, contacts(phone, name)")
     .in("status", ["scheduled", "confirmed"]).gt("starts_at", sinceIso).order("starts_at", { ascending: true }).limit(500);
   const mine = (appts || []).filter((a: any) => last10(a?.contacts?.phone || "") === fromL10);
-  // v19: several businesses may have texted this person. The one that texted them most recently owns the reply.
-  let lastAccount: string | null = null;
+
+  // v20: which businesses texted this person? `recent` = in the last 7 days (most recent first); `lastAccount` = most recent in 30 days.
+  let recent: string[] = []; let lastAccount: string | null = null;
   try {
-    const { data: lastOut } = await sb.from("sms_outbound_log").select("account_id").eq("to_l10", fromL10).not("account_id", "is", null)
-      .gt("created_at", new Date(Date.now() - 30 * 86400000).toISOString()).order("created_at", { ascending: false }).limit(1).maybeSingle();
-    lastAccount = (lastOut as any)?.account_id || null;
+    const { data: outs } = await sb.from("sms_outbound_log").select("account_id, created_at").eq("to_l10", fromL10).not("account_id", "is", null)
+      .gt("created_at", new Date(Date.now() - 30 * 86400000).toISOString()).order("created_at", { ascending: false }).limit(60);
+    const weekAgo = Date.now() - 7 * 86400000;
+    for (const o of (outs || []) as any[]) { if (!lastAccount) lastAccount = o.account_id; if (new Date(o.created_at).getTime() >= weekAgo && !recent.includes(o.account_id)) recent.push(o.account_id); }
   } catch (e) { console.error("msg-inbound: outbound log lookup", String(e)); }
-  const match = lastAccount ? (mine.find((a: any) => a.account_id === lastAccount) || null) : (mine[0] || null);
-  if (!match && lastAccount && !crew) {
-    // We know which business texted them, but there is no appointment to act on: tell the business, and name it in the reply.
-    const [{ data: la }, { data: asst }] = await Promise.all([
-      sb.from("accounts").select("name, settings").eq("id", lastAccount).maybeSingle(),
-      sb.from("assistants").select("twilio_number").eq("account_id", lastAccount).not("twilio_number", "is", null).order("created_at").limit(1).maybeSingle(),
-    ]);
-    const ls: any = (la as any)?.settings || {}; const biz = String((la as any)?.name || "the business");
-    if (OPT_OUT.has(upper)) { await sb.from("suppressions").upsert({ account_id: lastAccount, customer_identifier: from, reason: "opt_out" }, { onConflict: "account_id,customer_identifier" }); return xml(); }
-    if (OPT_IN.has(upper)) { await sb.from("suppressions").delete().eq("account_id", lastAccount).eq("customer_identifier", from); return xml(); }
+  recent = recent.slice(0, 4);
+
+  // Crew phones keep the old behaviour: appointment match or nothing.
+  if (crew) { if (mine[0]) return await routeTo(sb, mine[0].account_id, from, bodyText, upper, mine); return xml(`Didn't catch that. Text HELP for what I can do.`); }
+
+  // They are answering "Which business is this for?"
+  let pend: any = null;
+  try { const { data } = await sb.from("sms_reply_pending").select("options, body, created_at").eq("to_l10", fromL10).maybeSingle(); if (data && Date.now() - new Date((data as any).created_at).getTime() < 24 * 3600000) pend = data; } catch (e) { console.error("msg-inbound: pending lookup", String(e)); }
+  if (pend) {
+    const opts: Opt[] = Array.isArray(pend.options) ? pend.options : [];
+    const n = /^\s*(\d)\s*\.?\s*$/.exec(bodyText);
+    const pick = (n ? opts[Number(n[1]) - 1] : null) || byName(opts, bodyText);
+    if (pick) { await sb.from("sms_reply_pending").delete().eq("to_l10", fromL10); const held = String(pend.body || ""); return await routeTo(sb, pick.id, from, held, held.toUpperCase().trim(), mine); }
+    if (OPT_OUT.has(upper)) { for (const o of opts) await sb.from("suppressions").upsert({ account_id: o.id, customer_identifier: from, reason: "opt_out" }, { onConflict: "account_id,customer_identifier" }); await sb.from("sms_reply_pending").delete().eq("to_l10", fromL10); return xml(); }
     if (!bodyText || upper === "HELP") return xml();
-    const box = String(ls.alert_email || ls.escalation_email || "").trim();
-    const fromA = String(ls.email_reply_from || `${biz} <no-reply@client.sidekicklogistics.com>`).trim();
-    if (box) await sendEmail(fromA, box, `Text reply from ${from}`, `${from} replied to a text from ${biz}:\n\n"${bodyText}"\n\nDonna told them you will follow up. Reach them at ${from}.`);
-    const d = last10(String((asst as any)?.twilio_number || "")); const phone = d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : "";
-    return xml(`Thanks for your message. ${biz} will follow up if needed.${phone ? ` For anything urgent, call ${biz} at ${phone}.` : ""} Reply STOP to opt out.`);
-  }
-  if (!match) {
-    if (crew) return xml(`Didn't catch that. Text HELP for what I can do.`);
-    // v18: nobody to route this to (no recent or upcoming appointment for this phone). Say so instead of staying silent.
-    console.warn("msg-inbound: unmatched reply on the shared number from", fromL10.slice(-4));
-    if (!bodyText || OPT_OUT.has(upper) || OPT_IN.has(upper) || upper === "HELP") return xml();
-    return xml("Thanks for your message. This number sends automated notifications and is not monitored. Please call the business directly. Reply STOP to opt out.");
+    await sb.from("sms_reply_pending").update({ body: bodyText, created_at: new Date().toISOString() }).eq("to_l10", fromL10);   // not an answer: hold the newer message, ask again
+    return xml(askText(opts));
   }
 
-  const accountId = match.account_id as string;
-  const { data: acct } = await sb.from("accounts").select("name, settings").eq("id", accountId).maybeSingle();
-  const settings: any = acct?.settings || {};
-  const business = acct?.name || "us";
-  const tz = String(settings.timezone || "America/Chicago");
+  // More than one business texted them this week: work out which one they mean, or ask.
+  if (recent.length >= 2) {
+    const { data: accs } = await sb.from("accounts").select("id, name").in("id", recent);
+    const opts: Opt[] = recent.map((id) => ({ id, name: String(((accs || []) as any[]).find((a) => a.id === id)?.name || "").trim() })).filter((o) => o.name);
+    if (opts.length >= 2) {
+      if (OPT_OUT.has(upper)) { for (const o of opts) await sb.from("suppressions").upsert({ account_id: o.id, customer_identifier: from, reason: "opt_out" }, { onConflict: "account_id,customer_identifier" }); return xml(); }
+      if (OPT_IN.has(upper)) { for (const o of opts) await sb.from("suppressions").delete().eq("account_id", o.id).eq("customer_identifier", from); return xml(); }
+      if (!bodyText || upper === "HELP") return xml();
+      let pick = byName(opts, bodyText);                                        // "tell Joe I'm running late"
+      if (!pick && APPT_WORD.test(bodyText)) { const withAppt = opts.filter((o) => mine.some((a: any) => a.account_id === o.id)); if (withAppt.length === 1) pick = withAppt[0]; }   // "confirm" fits only one of them
+      if (pick) return await routeTo(sb, pick.id, from, bodyText, upper, mine);
+      await sb.from("sms_reply_pending").upsert({ to_l10: fromL10, options: opts, body: bodyText, created_at: new Date().toISOString() }, { onConflict: "to_l10" });
+      return xml(askText(opts));
+    }
+  }
+
+  const target = recent[0] || lastAccount || (mine[0]?.account_id ?? null);
+  if (target) return await routeTo(sb, target, from, bodyText, upper, mine);
+
+  // Nobody to route this to. Say so instead of staying silent.
+  console.warn("msg-inbound: unmatched reply on the shared number from", fromL10.slice(-4));
+  if (!bodyText || OPT_OUT.has(upper) || OPT_IN.has(upper) || upper === "HELP") return xml();
+  return xml("Thanks for your message. This number sends automated notifications and is not monitored. Please call the business directly. Reply STOP to opt out.");
+}
+
+type Opt = { id: string; name: string };
+const APPT_WORD = /^\s*(c|y|yes|confirm|confirmed|r|reschedule|cancel|late|running late)\b/i;
+const askText = (opts: Opt[]) => `Which business is this for? Reply ${opts.map((o, i) => `${i + 1} for ${o.name}`).join(opts.length === 2 ? " or " : ", ")}.`;
+// The reply names exactly one of the businesses (full name, or a word of 4+ letters that only that business has).
+function byName(opts: Opt[], text: string): Opt | null {
+  const t = String(text || "").toLowerCase(); if (!t) return null;
+  const hits = opts.filter((o) => { const nm = o.name.toLowerCase(); if (t.includes(nm)) return true;
+    return nm.split(/[^a-z0-9']+/).filter((w) => w.length >= 4).some((w) => t.includes(w) && opts.filter((p) => p.name.toLowerCase().includes(w)).length === 1); });
+  return hits.length === 1 ? hits[0] : null;
+}
+
+// Hand one message to one business: its appointment with this person if there is one, otherwise its inbox.
+async function routeTo(sb: any, accountId: string, from: string, bodyText: string, upper: string, mine: any[]): Promise<Response> {
+  const match = mine.find((a: any) => a.account_id === accountId) || null;
+  const [{ data: acct }, { data: asst }] = await Promise.all([
+    sb.from("accounts").select("name, settings").eq("id", accountId).maybeSingle(),
+    sb.from("assistants").select("twilio_number").eq("account_id", accountId).not("twilio_number", "is", null).order("created_at").limit(1).maybeSingle(),
+  ]);
+  const settings: any = (acct as any)?.settings || {};
+  const business = String((acct as any)?.name || "the business");
   const generalBox = String(settings.alert_email || settings.escalation_email || "").trim();
   const fromAddr = String(settings.email_reply_from || `${business} <no-reply@client.sidekicklogistics.com>`).trim();
-  const when = fmtWhen(match.starts_at as string, tz);
-  const clientName = String(match?.contacts?.name || from).trim();
 
   if (OPT_OUT.has(upper)) { await sb.from("suppressions").upsert({ account_id: accountId, customer_identifier: from, reason: "opt_out" }, { onConflict: "account_id,customer_identifier" }); return xml(); }
   if (OPT_IN.has(upper)) { await sb.from("suppressions").delete().eq("account_id", accountId).eq("customer_identifier", from); return xml(); }
 
+  if (!match) {
+    // No appointment to act on: tell the business, and name it in the reply.
+    if (!bodyText || upper === "HELP") return xml();
+    if (generalBox) await sendEmail(fromAddr, generalBox, `Text reply from ${from}`, `${from} replied to a text from ${business}:\n\n"${bodyText}"\n\nDonna told them you will follow up. Reach them at ${from}.`);
+    const d = last10(String((asst as any)?.twilio_number || "")); const phone = d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : "";
+    return xml(`Thanks for your message. ${business} will follow up if needed.${phone ? ` For anything urgent, call ${business} at ${phone}.` : ""} Reply STOP to opt out.`);
+  }
+
+  const tz = String(settings.timezone || "America/Chicago");
+  const when = fmtWhen(match.starts_at as string, tz);
+  const clientName = String(match?.contacts?.name || from).trim();
   // Deterministic appointment replies (confirm / move / cancel / late / when). Reply inline from the shared number.
   const q = await invoke("msg-quick", { account_id: accountId, from, body: bodyText, send: false });
   if (q?.handled && q.reply) return xml(String(q.reply));
-
-  if (generalBox) await sendEmail(fromAddr, generalBox, "Text reply from a client", `${clientName} replied by text about their ${when} appointment:\n\n\"${bodyText}\"\n\nReach them at ${from}.`);
+  if (generalBox) await sendEmail(fromAddr, generalBox, "Text reply from a client", `${clientName} replied by text about their ${when} appointment:\n\n"${bodyText}"\n\nReach them at ${from}.`);
   return xml(`Thanks! ${business} will follow up if needed. Reply R to move your appointment, CANCEL to cancel it, or STOP to opt out.`);
 }
 
